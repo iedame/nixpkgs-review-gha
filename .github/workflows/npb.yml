@@ -1,0 +1,138 @@
+name: npb
+run-name: "npb #${{ inputs.pr }}"
+
+# Compare the builds before and after a pull request with npb
+# (https://github.com/samestep/npb). The reports are shown on the run page and
+# nothing is posted to the pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull Request Number"
+        required: true
+        type: string
+      x86_64-linux:
+        description: "Run on x86_64-linux"
+        required: true
+        type: boolean
+        default: true
+      aarch64-linux:
+        description: "Run on aarch64-linux"
+        required: true
+        type: boolean
+        default: true
+      aarch64-darwin:
+        description: "Run on aarch64-darwin"
+        required: true
+        type: boolean
+        default: true
+      tests:
+        description: "Build tests of affected packages"
+        required: true
+        type: boolean
+        default: true
+      packages:
+        description: "Only these packages (separated by spaces)"
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      merge: ${{ steps.pr.outputs.merge }}
+    steps:
+      - name: find the merge commit
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          pr=${PR#\#}
+          [[ $pr =~ ^[0-9]+$ ]] || { echo "::error::Not a pull request number: $PR"; exit 1; }
+          for _ in {1..15}; do
+            json=$(gh api "repos/NixOS/nixpkgs/pulls/$pr")
+            state=$(jq -r 'if .merged then "merged" elif .mergeable == null then "unknown" else .mergeable end' <<< "$json")
+            [[ $state == unknown ]] || break
+            sleep 2
+          done
+          case $state in
+            true | merged) ;;
+            *) echo "::error::The pull request cannot be merged (mergeable: $state)"; exit 1 ;;
+          esac
+          echo "merge=$(jq -r .merge_commit_sha <<< "$json")" >> "$GITHUB_OUTPUT"
+
+  npb:
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [x86_64-linux, aarch64-linux, aarch64-darwin]
+        exclude:
+          - system: ${{ !inputs.x86_64-linux && 'x86_64-linux' || '' }}
+          - system: ${{ !inputs.aarch64-linux && 'aarch64-linux' || '' }}
+          - system: ${{ !inputs.aarch64-darwin && 'aarch64-darwin' || '' }}
+    runs-on: >-
+      ${{ (matrix.system == 'x86_64-linux' && 'ubuntu-latest')
+      || (matrix.system == 'aarch64-linux' && 'ubuntu-24.04-arm')
+      || 'macos-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /flake.lock
+            /flake.nix
+
+      - name: setup nix
+        uses: $/.github/actions/setup-nix
+        with:
+          system: ${{ matrix.system }}
+          sandbox: ${{ matrix.system == 'aarch64-darwin' && 'relaxed' || 'true' }}
+
+      # setup-nix gives nearly the whole disk to /nix, so keep everything there.
+      # Fetch only the merge commit and its parents: "npb --pr" would download
+      # most of the history of nixpkgs.
+      - name: fetch nixpkgs
+        env:
+          MERGE: ${{ needs.prepare.outputs.merge }}
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /nix/work
+          sudo chown "$USER" /nix/work
+          git init -q /nix/work/nixpkgs
+          git -C /nix/work/nixpkgs fetch -q --depth=2 https://github.com/NixOS/nixpkgs "$MERGE"
+
+      - name: run npb
+        env:
+          MERGE: ${{ needs.prepare.outputs.merge }}
+          SYSTEM: ${{ matrix.system }}
+          TESTS: ${{ inputs.tests }}
+          PACKAGES: ${{ inputs.packages }}
+          NIXPKGS_ALLOW_UNFREE: 1
+          XDG_CACHE_HOME: /nix/work/cache
+        run: |
+          set -euo pipefail
+          base=$(git -C /nix/work/nixpkgs rev-parse "$MERGE^1")
+          args=(-C /nix/work/nixpkgs --base "$base" --head "$MERGE" --no-merge)
+          [[ $TESTS == true ]] || args+=(--no-tests)
+          read -ra packages <<< "$PACKAGES"
+          for package in ${packages[@]+"${packages[@]}"}; do args+=(-p "$package"); done
+          nix run .#npb -- "${args[@]}" > "npb_$SYSTEM.md"
+          cat "npb_$SYSTEM.md" >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npb_${{ matrix.system }}.md
+          path: npb_${{ matrix.system }}.md
+          if-no-files-found: error
+          archive: false
+
+      - name: disk space
+        if: always()
+        run: df -h / /nix
