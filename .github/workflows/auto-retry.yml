@@ -1,0 +1,28 @@
+name: auto-retry
+
+# The report is only posted when the jobs of all systems succeed. Most failures
+# are temporary (evaluation not ready, download errors), so failed jobs are
+# retried once.
+on:
+  workflow_run:
+    workflows: [review]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: >-
+      github.repository == 'iedame/nixpkgs-review-gha'
+      && github.event.workflow_run.conclusion == 'failure'
+      && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      # give temporary problems a moment to clear
+      - run: sleep 120
+      - run: gh run rerun "$RUN_ID" --failed
