@@ -32,5 +32,5 @@ jobs:
             grep -qx "$pr" <<< "$done_prs" && continue
             echo "Starting review of #$pr"
             # nixpkgs-review skips x86_64-darwin on master and reports "No rebuilds"
-            gh workflow run review.yml -f pr="$pr" -f x86_64-darwin=no
+            gh workflow run review.yml -f pr="$pr" -f x86_64-darwin=no -f tests=true
           done
