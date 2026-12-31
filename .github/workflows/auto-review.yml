@@ -1,0 +1,35 @@
+name: auto-review
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+
+permissions:
+  actions: write
+
+concurrency:
+  group: auto-review
+
+jobs:
+  dispatch:
+    if: github.repository == 'iedame/nixpkgs-review-gha'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # "user-review-requested" matches only requests by name, not to teams
+      - run: |
+          set -euo pipefail
+          since=$(date -u -d '7 days ago' +%F)
+          done_prs=$(gh run list -w review.yml -L 300 --json displayTitle \
+            -q '.[].displayTitle | capture("^review #(?<n>[0-9]+)").n')
+          prs=$(gh api -X GET search/issues -f per_page=100 \
+            -f q="repo:NixOS/nixpkgs is:pr is:open draft:false author:r-ryantm user-review-requested:iedame created:>=$since" \
+            -q '.items[] | select(any(.labels[].name; test("rebuild-(linux|darwin): 501\\+")) | not) | .number')
+          for pr in $prs; do
+            grep -qx "$pr" <<< "$done_prs" && continue
+            echo "Starting review of #$pr"
+            gh workflow run review.yml -f pr="$pr"
+          done
